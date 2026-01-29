@@ -1,5 +1,6 @@
 use crate::common::*;
 use crate::peer::*;
+use crate::database::Database;
 use hbb_common::{
     allow_err, bail,
     bytes::{Bytes, BytesMut},
@@ -22,7 +23,7 @@ use hbb_common::{
         self,
         io::{AsyncReadExt, AsyncWriteExt},
         net::{TcpListener, TcpStream},
-        sync::{mpsc, Mutex},
+        sync::{mpsc, Mutex, RwLock},
         time::{interval, Duration},
     },
     tokio_util::codec::Framed,
@@ -33,12 +34,14 @@ use hbb_common::{
 use ipnetwork::Ipv4Network;
 use sodiumoxide::crypto::sign;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     sync::Arc,
     time::Instant,
 };
+
+type AuthenticatedSessions = Arc<RwLock<HashSet<SocketAddr>>>;
 
 #[derive(Clone, Debug)]
 enum Data {
@@ -88,6 +91,8 @@ pub struct RendezvousServer {
     relay_servers0: Arc<RelayServers>,
     rendezvous_servers: Arc<Vec<String>>,
     inner: Arc<Inner>,
+    db: Database,
+    authenticated: AuthenticatedSessions,
 }
 
 enum LoopFailure {
@@ -127,6 +132,11 @@ impl RendezvousServer {
                     .unwrap_or_default(),
             )
         };
+        
+        // Inicializar banco de dados
+        let db = Database::new("./db_v2.sqlite3").await?;
+        log::info!("Database initialized successfully");
+        
         let mut rs = Self {
             tcp_punch: Arc::new(Mutex::new(HashMap::new())),
             pm,
@@ -142,6 +152,8 @@ impl RendezvousServer {
                 mask,
                 local_ip,
             }),
+            db,
+            authenticated: Arc::new(RwLock::new(HashSet::new())),
         };
         log::info!("mask: {:?}", rs.inner.mask);
         log::info!("local-ip: {:?}", rs.inner.local_ip);
@@ -339,7 +351,76 @@ impl RendezvousServer {
                         }
                     }
                 }
+                Some(rendezvous_message::Union::AuthRequest(auth_req)) => {
+                    log::info!("Auth request from {} - username: {}", addr, auth_req.username);
+                    let mut msg_out = RendezvousMessage::new();
+                    
+                    // Validar token
+                    let token_valid = match self.db.validate_token(&auth_req.token).await {
+                        Ok(valid) => valid,
+                        Err(e) => {
+                            log::error!("Erro ao validar token: {}", e);
+                            false
+                        }
+                    };
+                    
+                    if !token_valid {
+                        log::warn!("Token inválido de {}: {}", addr, auth_req.token);
+                        msg_out.set_auth_response(AuthResponse {
+                            result: auth_response::Result::INVALID_TOKEN.into(),
+                            message: "Token inválido ou inativo".to_string(),
+                            ..Default::default()
+                        });
+                        socket.send(&msg_out, addr).await?;
+                        return Ok(());
+                    }
+                    
+                    // Validar credenciais
+                    let auth_valid = match self.db.authenticate_user(&auth_req.username, &auth_req.password).await {
+                        Ok(valid) => valid,
+                        Err(e) => {
+                            log::error!("Erro ao autenticar usuário {}: {}", auth_req.username, e);
+                            msg_out.set_auth_response(AuthResponse {
+                                result: auth_response::Result::SERVER_ERROR.into(),
+                                message: "Erro interno do servidor".to_string(),
+                                ..Default::default()
+                            });
+                            socket.send(&msg_out, addr).await?;
+                            return Ok(());
+                        }
+                    };
+                    
+                    if auth_valid {
+                        // Atualizar último login
+                        let _ = self.db.update_last_login(&auth_req.username).await;
+                        
+                        // Marcar como autenticado
+                        self.authenticated.write().await.insert(addr);
+                        
+                        log::info!("Usuário {} autenticado com sucesso de {}", auth_req.username, addr);
+                        msg_out.set_auth_response(AuthResponse {
+                            result: auth_response::Result::OK.into(),
+                            message: "Autenticado com sucesso".to_string(),
+                            ..Default::default()
+                        });
+                    } else {
+                        log::warn!("Credenciais inválidas para usuário {} de {}", auth_req.username, addr);
+                        msg_out.set_auth_response(AuthResponse {
+                            result: auth_response::Result::INVALID_CREDENTIALS.into(),
+                            message: "Usuário ou senha inválidos".to_string(),
+                            ..Default::default()
+                        });
+                    }
+                    
+                    socket.send(&msg_out, addr).await?;
+                }
                 Some(rendezvous_message::Union::RegisterPk(rk)) => {
+                    // Verificar se está autenticado
+                    if !self.authenticated.read().await.contains(&addr) {
+                        log::warn!("Tentativa de RegisterPk sem autenticação de {}", addr);
+                        return send_rk_res(socket, addr, register_pk_response::Result::SERVER_ERROR).await;
+                    }
+                    
                     if rk.uuid.is_empty() || rk.pk.is_empty() {
                         return Ok(());
                     }
@@ -553,11 +634,88 @@ impl RendezvousServer {
                     msg_out.set_test_nat_response(res);
                     Self::send_to_sink(sink, msg_out).await;
                 }
+                Some(rendezvous_message::Union::AuthRequest(auth_req)) => {
+                    log::info!("Auth request via TCP from {} - username: {}", addr, auth_req.username);
+                    let mut msg_out = RendezvousMessage::new();
+                    
+                    // Validar token
+                    let token_valid = match self.db.validate_token(&auth_req.token).await {
+                        Ok(valid) => valid,
+                        Err(e) => {
+                            log::error!("Erro ao validar token: {}", e);
+                            false
+                        }
+                    };
+                    
+                    if !token_valid {
+                        log::warn!("Token inválido via TCP de {}: {}", addr, auth_req.token);
+                        msg_out.set_auth_response(AuthResponse {
+                            result: auth_response::Result::INVALID_TOKEN.into(),
+                            message: "Token inválido ou inativo".to_string(),
+                            ..Default::default()
+                        });
+                        Self::send_to_sink(sink, msg_out).await;
+                        return false;
+                    }
+                    
+                    // Validar credenciais
+                    let auth_valid = match self.db.authenticate_user(&auth_req.username, &auth_req.password).await {
+                        Ok(valid) => valid,
+                        Err(e) => {
+                            log::error!("Erro ao autenticar usuário {} via TCP: {}", auth_req.username, e);
+                            msg_out.set_auth_response(AuthResponse {
+                                result: auth_response::Result::SERVER_ERROR.into(),
+                                message: "Erro interno do servidor".to_string(),
+                                ..Default::default()
+                            });
+                            Self::send_to_sink(sink, msg_out).await;
+                            return false;
+                        }
+                    };
+                    
+                    if auth_valid {
+                        // Atualizar último login
+                        let _ = self.db.update_last_login(&auth_req.username).await;
+                        
+                        // Marcar como autenticado
+                        self.authenticated.write().await.insert(addr);
+                        
+                        log::info!("Usuário {} autenticado com sucesso via TCP de {}", auth_req.username, addr);
+                        msg_out.set_auth_response(AuthResponse {
+                            result: auth_response::Result::OK.into(),
+                            message: "Autenticado com sucesso".to_string(),
+                            ..Default::default()
+                        });
+                    } else {
+                        log::warn!("Credenciais inválidas para usuário {} via TCP de {}", auth_req.username, addr);
+                        msg_out.set_auth_response(AuthResponse {
+                            result: auth_response::Result::INVALID_CREDENTIALS.into(),
+                            message: "Usuário ou senha inválidos".to_string(),
+                            ..Default::default()
+                        });
+                    }
+                    
+                    Self::send_to_sink(sink, msg_out).await;
+                    return true; // Manter conexão aberta
+                }
                 Some(rendezvous_message::Union::RegisterPk(_)) => {
-                    let res = register_pk_response::Result::NOT_SUPPORT;
+                    // Verificar se está autenticado
+                    if !self.authenticated.read().await.contains(&addr) {
+                        log::warn!("Tentativa de RegisterPk via TCP sem autenticação de {}", addr);
+                        let mut msg_out = RendezvousMessage::new();
+                        msg_out.set_register_pk_response(RegisterPkResponse {
+                            result: register_pk_response::Result::SERVER_ERROR.into(),
+                            ..Default::default()
+                        });
+                        Self::send_to_sink(sink, msg_out).await;
+                        return false;
+                    }
+                    
+                    // Autenticado - permitir RegisterPk
+                    log::info!("RegisterPk permitido via TCP de {} (autenticado)", addr);
                     let mut msg_out = RendezvousMessage::new();
                     msg_out.set_register_pk_response(RegisterPkResponse {
-                        result: res.into(),
+                        result: register_pk_response::Result::OK.into(),
                         ..Default::default()
                     });
                     Self::send_to_sink(sink, msg_out).await;

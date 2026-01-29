@@ -11,6 +11,10 @@ name = "hbbr"
 path = "src/hbbr.rs"
 
 [[bin]]
+name = "test-auth"
+path = "src/test_auth_client.rs"
+
+[[bin]]
 name = "rustdesk-utils"
 path = "src/utils.rs"
 
@@ -47,6 +51,7 @@ regex = "1.4"
 tower-http = { version = "0.3", features = ["fs", "trace", "cors"] }
 http = "0.2"
 flexi_logger = { version = "0.22", features = ["async", "use_chrono_for_offset", "dont_minimize_extra_stacks"] }
+env_logger = "0.10"
 ipnetwork = "0.20"
 local-ip-address = "0.5.1"
 dns-lookup = "1.0.8"
