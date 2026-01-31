@@ -336,9 +336,21 @@ impl RendezvousServer {
         if let Ok(msg_in) = RendezvousMessage::parse_from_bytes(bytes) {
             match msg_in.union {
                 Some(rendezvous_message::Union::RegisterPeer(rp)) => {
-                    // B registered
+                    // Verificar se está autenticado
+                    if !self.authenticated.read().await.contains(&addr) {
+                        log::warn!("Tentativa de RegisterPeer sem autenticação de {}", addr);
+                        let mut msg_out = RendezvousMessage::new();
+                        msg_out.set_register_peer_response(RegisterPeerResponse {
+                            request_pk: false,
+                            ..Default::default()
+                        });
+                        socket.send(&msg_out, addr).await?;
+                        return Ok(());
+                    }
+                    
+                    // B registered (autenticado)
                     if !rp.id.is_empty() {
-                        log::trace!("New peer registered: {:?} {:?}", &rp.id, &addr);
+                        log::info!("Peer registrado (autenticado): {:?} de {:?}", &rp.id, &addr);
                         self.update_addr(rp.id, addr, socket).await?;
                         if self.inner.serial > rp.serial {
                             let mut msg_out = RendezvousMessage::new();
@@ -570,6 +582,16 @@ impl RendezvousServer {
         ws: bool,
     ) -> bool {
         if let Ok(msg_in) = RendezvousMessage::parse_from_bytes(bytes) {
+            // Verificar autenticação para todas as mensagens EXCETO AuthRequest
+            let is_auth_request = matches!(msg_in.union, Some(rendezvous_message::Union::AuthRequest(_)));
+            
+            if !is_auth_request && !self.authenticated.read().await.contains(&addr) {
+                log::warn!("Tentativa de acesso via TCP sem autenticação de {} - tipo: {:?}", addr, 
+                    msg_in.union.as_ref().map(|u| std::mem::discriminant(u)));
+                // Fechar conexão retornando false
+                return false;
+            }
+            
             match msg_in.union {
                 Some(rendezvous_message::Union::PunchHoleRequest(ph)) => {
                     // there maybe several attempt, so sink can be none

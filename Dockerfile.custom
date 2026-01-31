@@ -1,0 +1,32 @@
+# Build stage
+FROM rust:1.83 as builder
+
+WORKDIR /app
+COPY . .
+
+# Compilar os binários
+RUN cargo build --release
+
+# Runtime stage
+FROM debian:bookworm-slim
+
+# Instalar dependências necessárias
+RUN apt-get update && apt-get install -y \
+    sqlite3 \
+    ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+# Copiar binários compilados
+COPY --from=builder /app/target/release/hbbs /usr/local/bin/
+COPY --from=builder /app/target/release/hbbr /usr/local/bin/
+COPY --from=builder /app/target/release/rustdesk-utils /usr/local/bin/
+
+# Criar diretório de dados
+RUN mkdir -p /data
+WORKDIR /data
+
+# Expor portas
+EXPOSE 21115 21116 21116/udp 21117 21118 21119
+
+# Volume para persistir dados (chaves, database)
+VOLUME ["/data"]
